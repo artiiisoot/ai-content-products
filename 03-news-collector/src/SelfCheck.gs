@@ -139,7 +139,6 @@ function runSelfCheck() {
     matchExistingStory_(realStories, { title: junkTitle, keyword: '지란지교시큐리티' }) === -1,
     'matchExistingStory_ 회사명뿐인 새 기사도 흡수되지 않는다'
   );
-  // 회사명을 빼고도 내용이 충분한 정상 쌍은 기존처럼 병합되어야 한다(임계값을 올리지 않은 이유).
   var hancomA = '한컴위드, 두바이에 금 RWA 합작법인 설립…중동 디지털 금융 시장 공략';
   var hancomB = '금·블록체인 사업 확장하는 한컴위드...두바이 거점으로 중동시장 공략';
   var hancomStories = [

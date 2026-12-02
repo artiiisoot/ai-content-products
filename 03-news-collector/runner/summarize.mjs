@@ -11,18 +11,21 @@
  *   node --env-file=.env summarize.mjs weekly      # 최근 7일 주간 콘텐츠 후보
  *   node --env-file=.env summarize.mjs check       # 시트 '지금 생성 요청' 버튼 폴링 (요청 있으면 weekly 즉시 실행)
  *   node --env-file=.env summarize.mjs backfill 2026-08-24 2026-08-31  # 과거 날짜 구간 일일요약 백필(발행일 기준)
+ *   node --env-file=.env summarize.mjs catchup     # 밀린 일일요약/주간후보 자동 복구 (Mac 꺼져 있던 날 따라잡기)
  *   node summarize.mjs selfcheck                    # 네트워크 없이 순수 로직 점검
  *
  * 필요한 환경변수(.env 참고):
  *   WEBAPP_URL, WEBAPP_TOKEN, LITELLM_KEY  (LITELLM_URL, MODEL 은 기본값 있음)
  */
 
+import { readFileSync, writeFileSync } from 'node:fs';
+
 const CONFIG = {
   webappUrl: process.env.WEBAPP_URL,
   webappToken: process.env.WEBAPP_TOKEN,
   litellmUrl: process.env.LITELLM_URL || 'https://litellm.ops.raonops.com',
   litellmKey: process.env.LITELLM_KEY,
-  model: process.env.MODEL || 'claude-sonnet-4-6',
+  model: process.env.MODEL || 'claude-sonnet-5',
 };
 
 /** Claude 응답이 ```json 코드펜스로 감싸져 있어도 순수 JSON으로 파싱한다. */
@@ -148,12 +151,27 @@ async function runDaily() {
   console.log(`일일요약 기록 완료: ${written}건`);
 }
 
-async function runWeekly() {
+// weekStart(월요일 yyyy-MM-dd)를 주면 그 주를 복구 생성한다. 빠뜨린 주(러너가 죽었거나 Mac이 꺼져 있던 주)를
+// 나중에 채우기 위한 경로이며, 평소 자동 실행은 인자 없이 "지난 월~일"을 대상으로 한다.
+async function runWeekly(weekStart) {
   requireConfig(['webappUrl', 'webappToken', 'litellmKey']);
-  // 1순위: 이번주 일일요약. 없거나 일부만 있어도 막히지 않도록,
+  let getExtra = { days: 7 };
+  let postExtra = {};
+  if (weekStart) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart)) throw new Error('사용법: weekly [주 시작일(월요일) yyyy-MM-dd]');
+    const end = fmtLocalDate_(new Date(new Date(weekStart + 'T00:00:00').getTime() + 6 * 24 * 60 * 60 * 1000));
+    getExtra = { from: weekStart, to: end };
+    postExtra = { week: `${weekStart} ~ ${end}` };
+    console.log(`복구 모드: ${postExtra.week} 주차를 생성합니다.`);
+  }
+  // 1순위: 대상 주의 일일요약. 없거나 일부만 있어도 막히지 않도록,
   // 비어 있으면 이번주 수집 기사(뉴스수집)만으로 후보를 추출한다.
-  let { summaries } = await bridgeGet('recentSummaries', { days: 7 });
+  let { summaries } = await bridgeGet('recentSummaries', getExtra);
   if (!summaries || summaries.length === 0) {
+    if (weekStart) {
+      console.log(`${postExtra.week} 주차의 일일요약이 없어 건너뜁니다(먼저 backfill로 일일요약을 채우세요).`);
+      return;
+    }
     const { grouped } = await bridgeGet('weekNews', { days: 7 });
     summaries = weekNewsToSummaries(grouped);
     if (summaries.length) console.log(`일일요약이 없어 이번주 수집 기사 ${summaries.length}개 키워드로 후보를 추출합니다.`);
@@ -163,7 +181,7 @@ async function runWeekly() {
     return;
   }
   const candidates = await callGateway(buildWeeklyCandidatePrompt(summaries), 6000);
-  const { written } = await bridgePost('weeklyCandidates', candidates);
+  const { written } = await bridgePost('weeklyCandidates', candidates, postExtra);
   console.log(`주간 콘텐츠 후보 기록 완료: ${written}건`);
 }
 
@@ -227,6 +245,97 @@ async function runBackfill(startStr, endStr) {
   }
 }
 
+// ---------- 따라잡기(catch-up) ----------
+// [정책 2026-12-02] launchd StartCalendarInterval은 Mac이 꺼져 있던 시각을 보상 실행하지 않는다.
+// 실제 사고: 11-23(월) Mac이 꺼져 있어 그 주 주간후보가 영구 누락, 11-30은 node 소실로 실패.
+// 그래서 "어디까지 처리했는지"를 러너가 직접 파일에 적어두고, 실행될 때마다 밀린 만큼 이어서 채운다.
+// 시트를 조회해 비교하지 않는 이유: 수집범위는 기사 발행일에서 계산되므로 "11-20을 처리했다"와
+// 시트에 11-20 행이 있다가 1:1로 맞지 않는다(발행일이 더 이른 날로 묶일 수 있다). 전진만 하는
+// 커서가 단순하고, 중복 기록은 웹앱이 멱등(같은 수집범위·키워드/주차 교체)이라 안전하다.
+const CATCHUP_STATE_PATH = new URL('./.catchup-state.json', import.meta.url);
+const CATCHUP_MAX_DAYS = 14;   // 커서가 없거나 너무 오래됐을 때 거슬러 올라갈 최대 일수
+const CATCHUP_MAX_WEEKS = 8;
+
+function readCatchupState_() {
+  try {
+    return JSON.parse(readFileSync(CATCHUP_STATE_PATH, 'utf8'));
+  } catch {
+    return {}; // 파일이 없으면 최대 조회 범위부터 시작한다
+  }
+}
+
+function writeCatchupState_(state) {
+  writeFileSync(CATCHUP_STATE_PATH, JSON.stringify(state, null, 2) + '\n');
+}
+
+function addDays_(dateStr, n) {
+  const d = new Date(dateStr + 'T00:00:00');
+  d.setDate(d.getDate() + n);
+  return fmtLocalDate_(d);
+}
+
+/** today(yyyy-MM-dd) 기준 "가장 최근에 끝난 주"의 월요일. 월요일에 돌리면 지난주 월요일이 나온다. */
+function lastCompletedMonday_(today) {
+  const d = new Date(today + 'T00:00:00');
+  const sinceMonday = (d.getDay() + 6) % 7; // 월=0
+  d.setDate(d.getDate() - sinceMonday - 7);
+  return fmtLocalDate_(d);
+}
+
+/** 커서와 오늘 날짜로 "무엇을 채워야 하는지"만 계산한다(순수 함수 — selfcheck 대상). */
+function planCatchup_(state, today) {
+  const days = [];
+  const yesterday = addDays_(today, -1);
+  const floor = addDays_(today, -CATCHUP_MAX_DAYS);
+  let d = state.lastDailyDate && state.lastDailyDate > floor ? addDays_(state.lastDailyDate, 1) : floor;
+  while (d <= yesterday) { days.push(d); d = addDays_(d, 1); }
+
+  const weeks = [];
+  const lastMonday = lastCompletedMonday_(today);
+  const weekFloor = addDays_(lastMonday, -7 * (CATCHUP_MAX_WEEKS - 1));
+  let w = state.lastWeekStart && state.lastWeekStart > weekFloor ? addDays_(state.lastWeekStart, 7) : weekFloor;
+  while (w <= lastMonday) { weeks.push(w); w = addDays_(w, 7); }
+
+  return { days, weeks };
+}
+
+async function runCatchup() {
+  requireConfig(['webappUrl', 'webappToken', 'litellmKey']);
+  const today = fmtLocalDate_(new Date());
+  const state = readCatchupState_();
+  const { days, weeks } = planCatchup_(state, today);
+
+  if (days.length === 0 && weeks.length === 0) {
+    console.log('따라잡을 것 없음');
+    return;
+  }
+  console.log(`따라잡기: 일일요약 ${days.length}일, 주간후보 ${weeks.length}주`);
+
+  // 주간후보는 그 주의 일일요약에 기대므로 일일요약을 먼저 채운다.
+  for (const d of days) {
+    try {
+      await runBackfillDay(d);
+      state.lastDailyDate = d;          // 성공한 날까지만 커서를 올린다
+      writeCatchupState_(state);
+    } catch (e) {
+      console.error(`${d}: 실패 - ${String(e.message || e)} (다음 실행에서 다시 시도)`);
+      break;                            // 커서를 안 올렸으니 다음 번에 이 날부터 재개
+    }
+  }
+
+  for (const w of weeks) {
+    try {
+      await runWeekly(w);
+      state.lastWeekStart = w;
+      writeCatchupState_(state);
+    } catch (e) {
+      console.error(`${w} 주차: 실패 - ${String(e.message || e)} (다음 실행에서 다시 시도)`);
+      break;
+    }
+  }
+  console.log('따라잡기 완료');
+}
+
 /** 네트워크 없이 순수 로직만 점검. */
 function selfCheck() {
   const assert = (cond, msg) => { if (!cond) throw new Error('FAIL: ' + msg); };
@@ -247,19 +356,38 @@ function selfCheck() {
   assert(rangeFromArticles_([{ publishedAt: '2026-09-07' }, { publishedAt: '2026-09-07' }]) === '2026-09-07', 'rangeFromArticles_ 발행일 범위(같은 날)');
   assert(rangeFromArticles_([]) === '', 'rangeFromArticles_ 빈 배열');
 
+  // 따라잡기 날짜 계산 (네트워크 없이 검증 가능한 부분)
+  assert(addDays_('2026-11-30', 1) === '2026-12-01', 'addDays_ 월 넘김');
+  assert(addDays_('2026-12-02', -1) === '2026-12-01', 'addDays_ 역방향');
+  assert(lastCompletedMonday_('2026-12-02') === '2026-11-23', 'lastCompletedMonday_ 수요일 기준');
+  assert(lastCompletedMonday_('2026-11-30') === '2026-11-23', 'lastCompletedMonday_ 월요일에 돌리면 지난주');
+  assert(lastCompletedMonday_('2026-12-06') === '2026-11-23', 'lastCompletedMonday_ 일요일 기준');
+
+  const planned = planCatchup_({ lastDailyDate: '2026-11-29', lastWeekStart: '2026-11-16' }, '2026-12-02');
+  assert(JSON.stringify(planned.days) === JSON.stringify(['2026-11-30', '2026-12-01']), 'planCatchup_ 밀린 날만, 오늘 제외');
+  assert(JSON.stringify(planned.weeks) === JSON.stringify(['2026-11-23']), 'planCatchup_ 밀린 주만');
+
+  const upToDate = planCatchup_({ lastDailyDate: '2026-12-01', lastWeekStart: '2026-11-23' }, '2026-12-02');
+  assert(upToDate.days.length === 0 && upToDate.weeks.length === 0, 'planCatchup_ 최신이면 할 일 없음');
+
+  const fresh = planCatchup_({}, '2026-12-02');
+  assert(fresh.days[0] === '2026-11-18' && fresh.days.length === CATCHUP_MAX_DAYS, 'planCatchup_ 커서 없으면 최대 일수까지만');
+  assert(fresh.weeks.length === CATCHUP_MAX_WEEKS, 'planCatchup_ 커서 없으면 최대 주수까지만');
+
   console.log('selfcheck OK');
 }
 
 const cmd = process.argv[2];
 const actions = {
   daily: runDaily,
-  weekly: runWeekly,
+  weekly: () => runWeekly(process.argv[3]),
   check: runCheck,
   backfill: () => runBackfill(process.argv[3], process.argv[4]),
+  catchup: runCatchup,
   selfcheck: async () => selfCheck(),
 };
 if (!actions[cmd]) {
-  console.error('사용법: node summarize.mjs <daily|weekly|check|backfill <시작일> <종료일>|selfcheck>');
+  console.error('사용법: node summarize.mjs <daily|weekly [주 시작일(월)]|check|catchup|backfill <시작일> <종료일>|selfcheck>');
   process.exit(1);
 }
 actions[cmd]().catch((e) => { console.error(String(e.message || e)); process.exit(1); });

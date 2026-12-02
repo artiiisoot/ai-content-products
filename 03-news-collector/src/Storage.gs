@@ -37,7 +37,7 @@ function doGet(e) {
 
   if (action === 'recentSummaries') {
     var days = Number(e.parameter.days) || 7;
-    return jsonOut_({ summaries: getRecentSummaries_(days) });
+    return jsonOut_({ summaries: getRecentSummaries_(days, e.parameter.from, e.parameter.to) });
   }
 
   // [정책] 아직 하루치도 일일요약이 쌓이지 않은 주(설치 직후 등)에도 후보 생성이 막히지 않도록,
@@ -75,7 +75,7 @@ function doPost(e) {
     return jsonOut_({ ok: true, written: writeDailySummary_(body, e.parameter.date) });
   }
   if (action === 'weeklyCandidates') {
-    return jsonOut_({ ok: true, written: writeWeeklyCandidates_(body) });
+    return jsonOut_({ ok: true, written: writeWeeklyCandidates_(body, e.parameter.week) });
   }
   if (action === 'ackWeeklyCandidatesManualRequest') {
     PropertiesService.getScriptProperties().deleteProperty('WEEKLY_CANDIDATES_MANUAL_REQUESTED_AT');
@@ -162,7 +162,10 @@ function getRecentNewsRows_(days) {
 }
 
 /** 일일요약 탭에서 최근 N일 이내 생성된 요약만 반환 */
-function getRecentSummaries_(days) {
+// [정책 2026-12-02] from/to(yyyy-MM-dd)를 주면 "생성일시"가 아니라 "수집범위"로 거른다.
+// 지나간 주의 후보를 나중에 복구(backfill)할 때, 그 주에 해당하는 요약만 골라야 하기 때문이다
+// (생성일시 기준으로는 복구 시점이 오늘이라 어떤 과거 주도 못 고른다).
+function getRecentSummaries_(days, from, to) {
   var sheet = getSheet_(SHEET_NAMES.SUMMARY);
   if (sheet.getLastRow() < 2) return [];
   var rows = sheet.getRange(2, 1, sheet.getLastRow() - 1, SUMMARY_HEADERS.length).getValues();
@@ -172,9 +175,18 @@ function getRecentSummaries_(days) {
     summary: colIndex_(SUMMARY_HEADERS, 'AI요약') - 1,
     createdAt: colIndex_(SUMMARY_HEADERS, '생성일시') - 1
   };
-  var cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+  var pick;
+  if (from && to) {
+    pick = function (r) {
+      var d = summaryRangeKey_(r[0]).slice(0, 10); // "2026-11-18 ~ 2026-11-20" 같은 범위도 시작일로 판정
+      return d >= from && d <= to;
+    };
+  } else {
+    var cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
+    pick = function (r) { return r[c.createdAt] instanceof Date && r[c.createdAt].getTime() >= cutoff.getTime(); };
+  }
   return rows
-    .filter(function (r) { return r[c.createdAt] instanceof Date && r[c.createdAt].getTime() >= cutoff.getTime(); })
+    .filter(pick)
     .map(function (r) { return { keyword: r[c.keyword], count: r[c.count], summary: r[c.summary] }; });
 }
 
@@ -199,6 +211,11 @@ function writeDailySummary_(items, dateOverride) {
   var sheet = getSheet_(SHEET_NAMES.SUMMARY);
   var lastRow = sheet.getLastRow();
   var existingRows = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, SUMMARY_HEADERS.length).getValues() : [];
+  // [정책 2026-09-15] 같은 (수집범위, 키워드)는 새 값으로 교체한다 — 재시도/백필이 겹쳐도 중복 행이 안 쌓이게(멱등).
+  // 실제 사고: 웹앱이 기록은 했는데 응답만 오류로 와서 재시도했더니 09-14 요약 14건이 두 벌 생김.
+  var incoming = {};
+  newRows.forEach(function (r) { incoming[summaryRangeKey_(r[0]) + '\u0001' + String(r[1] || '')] = true; });
+  existingRows = existingRows.filter(function (r) { return !incoming[summaryRangeKey_(r[0]) + '\u0001' + String(r[1] || '')]; });
   var all = existingRows.concat(newRows);
   all.forEach(function (r) { r[0] = summaryRangeKey_(r[0]); });
   all.sort(function (a, b) {
@@ -207,9 +224,7 @@ function writeDailySummary_(items, dateOverride) {
   });
   sheet.getRange(2, 1, all.length, 1).setNumberFormat('@');
   sheet.getRange(2, 1, all.length, SUMMARY_HEADERS.length).setValues(all);
-  // [정책 2026-09-07] 날짜 표기 통일: 생성일시도 시트 로캘 기본 표기("2026. 9. 7") 대신
-  // "yyyy-MM-dd"로 고정한다. 값 자체는 Date 그대로 둬서 getRecentSummaries_의 getTime()
-  // 비교(정렬/필터)는 그대로 동작한다.
+  clearRowsBelow_(sheet, all.length, SUMMARY_HEADERS.length);
   var createdAtCol = colIndex_(SUMMARY_HEADERS, '생성일시');
   sheet.getRange(2, createdAtCol, all.length, 1).setNumberFormat('yyyy-MM-dd');
   return newRows.length;
@@ -218,7 +233,7 @@ function writeDailySummary_(items, dateOverride) {
 // [정책 2026-09-07] 주차범위는 실행 시각 기준 "지금부터 7일 전"이 아니라, 가장 최근에 끝난
 // 월요일~일요일 한 주로 고정한다(예: 월요일 아침에 실행하면 지난주 월~일). 실행 요일에 상관없이
 // 항상 달력상 완결된 한 주를 가리키게 하기 위해서다.
-function writeWeeklyCandidates_(items) {
+function writeWeeklyCandidates_(items, weekOverride) {
   if (!items || items.length === 0) return 0;
   var tz = Session.getScriptTimeZone() || 'Asia/Seoul';
   var p = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd').split('-');
@@ -227,18 +242,18 @@ function writeWeeklyCandidates_(items) {
   var thisMonday = new Date(todayLocal.getTime() - daysSinceMonday * 24 * 60 * 60 * 1000);
   var start = new Date(thisMonday.getTime() - 7 * 24 * 60 * 60 * 1000); // 지난주 월요일
   var end = new Date(thisMonday.getTime() - 1 * 24 * 60 * 60 * 1000); // 지난주 일요일
-  // [정책 2026-09-07] 날짜 표기 통일: 주차범위도 다른 시트(발행일/수집범위/등록일)와 같은
-  // "yyyy-MM-dd" 형식을 쓴다("8월 31일" 같은 한글 표기 대신).
-  var weekLabel = Utilities.formatDate(start, tz, 'yyyy-MM-dd') + ' ~ ' + Utilities.formatDate(end, tz, 'yyyy-MM-dd');
+  // weekOverride(러너의 `weekly <월요일>` 복구 실행)가 있으면 그 주차를 그대로 쓴다.
+  var weekLabel = String(weekOverride || '').trim() ||
+    (Utilities.formatDate(start, tz, 'yyyy-MM-dd') + ' ~ ' + Utilities.formatDate(end, tz, 'yyyy-MM-dd'));
   var newRows = items.map(function (c, i) {
     return [weekLabel, i + 1, c.title, c.keywords, c.reason, c.tieIn];
   });
   var sheet = getSheet_(SHEET_NAMES.CANDIDATES);
   var lastRow = sheet.getLastRow();
   var existingRows = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, CANDIDATE_HEADERS.length).getValues() : [];
+  // [정책 2026-09-15] 같은 주차범위는 통째로 교체한다(멱등) — 수동 재실행/재시도 때 같은 주가 두 벌 쌓이지 않게.
+  existingRows = existingRows.filter(function (r) { return String(r[0] || '') !== weekLabel; });
   var all = existingRows.concat(newRows);
-  // [정책 2026-09-07] 주차범위 내림차순(최근 주가 위)을 유지한다 — 일일요약/뉴스수집 탭과 같은 정책.
-  // 같은 주차 안에서는 순위(1~7) 오름차순을 그대로 지킨다.
   all.forEach(function (r) { r[0] = String(r[0] || ''); });
   all.sort(function (a, b) {
     var wa = a[0].slice(0, 10), wb = b[0].slice(0, 10);
@@ -247,5 +262,12 @@ function writeWeeklyCandidates_(items) {
   });
   sheet.getRange(2, 1, all.length, 1).setNumberFormat('@');
   sheet.getRange(2, 1, all.length, CANDIDATE_HEADERS.length).setValues(all);
+  clearRowsBelow_(sheet, all.length, CANDIDATE_HEADERS.length);
   return newRows.length;
+}
+
+/** 교체로 행 수가 줄었을 때 아래에 남는 옛 행을 지운다(setValues는 범위 밖을 건드리지 않으므로). */
+function clearRowsBelow_(sheet, keptCount, numCols) {
+  var stale = sheet.getLastRow() - 1 - keptCount;
+  if (stale > 0) sheet.getRange(2 + keptCount, 1, stale, numCols).clearContent();
 }
